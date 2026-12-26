@@ -1,0 +1,9 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-AO-1.0
+// Rights-Reserved: TDM reserved under EU 2019/790 Art. 4(3), subject to LICENSE
+
+Package {
+    name: "unit_blood"
+    version: "0.1.0"
+    src: "src"
+    entry: "unit_blood.main"
+}

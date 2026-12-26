@@ -1,0 +1,472 @@
+<!-- SPDX-License-Identifier: LicenseRef-MITNC-AO-1.0 -->
+<!-- Rights-Reserved: TDM reserved under EU 2019/790 Art. 4(3), subject to LICENSE -->
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>unit-blood — Live MIMO Graph Visualizer</title>
+<style>
+  :root {
+    --bg: #0c0d10;
+    --panel: #13151b;
+    --border: #252936;
+    --text: #e6e8ef;
+    --muted: #8b92a7;
+    --gold: #f5b942;
+    --cyan: #38d9f5;
+    --crimson: #ef4444;
+    --green: #34d399;
+    --purple: #a78bfa;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text); font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; overflow: hidden; }
+  .app { display: grid; grid-template-rows: 48px 1fr 52px; grid-template-columns: 1fr 340px; height: 100vh; }
+  header { grid-column: 1 / -1; display: flex; align-items: center; gap: 12px; padding: 0 16px; background: var(--panel); border-bottom: 1px solid var(--border); }
+  .brand { font-weight: 700; color: var(--gold); letter-spacing: 0.04em; }
+  .crumb { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted); }
+  .crumb button { background: #1d212d; color: var(--cyan); border: 1px solid var(--border); border-radius: 4px; padding: 3px 8px; cursor: pointer; font: inherit; }
+  .crumb button:hover { border-color: var(--cyan); }
+  .spacer { flex: 1; }
+  .btn { background: #1c202c; color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 5px 10px; font: 12px inherit; cursor: pointer; }
+  .btn:hover { border-color: var(--gold); color: var(--gold); }
+  .btn.active { background: #2c2313; border-color: var(--gold); color: var(--gold); }
+  .canvas-wrap { position: relative; overflow: hidden; background: radial-gradient(circle at 1px 1px, #1b1e28 1px, transparent 0) 0 0 / 24px 24px; }
+  svg { width: 100%; height: 100%; display: block; cursor: grab; }
+  svg:active { cursor: grabbing; }
+  aside { background: var(--panel); border-left: 1px solid var(--border); display: flex; flex-direction: column; overflow: hidden; }
+  .panel-sec { padding: 12px 14px; border-bottom: 1px solid var(--border); }
+  .panel-sec h3 { margin: 0 0 8px 0; font-size: 11px; text-transform: uppercase; letter-spacing: 0.08em; color: var(--muted); }
+  .kv { font-size: 12px; line-height: 1.55; word-break: break-word; }
+  .kv .k { color: var(--cyan); }
+  .kv .err { color: var(--crimson); }
+  .kv .ok { color: var(--green); }
+  .trace-list { flex: 1; overflow-y: auto; padding: 8px 10px; font-size: 11.5px; }
+  .trace-item { padding: 6px 8px; border-radius: 5px; margin-bottom: 4px; border: 1px solid transparent; cursor: pointer; color: var(--muted); }
+  .trace-item.active { background: #1f1b12; border-color: var(--gold); color: var(--text); }
+  .trace-item.past { color: #b8bfd2; }
+  .trace-item.err { border-color: rgba(239,68,68,0.5); color: #fca5a5; }
+  footer { grid-column: 1 / -1; display: flex; align-items: center; gap: 10px; padding: 0 16px; background: var(--panel); border-top: 1px solid var(--border); font-size: 12px; }
+  input[type=range] { flex: 1; accent-color: var(--gold); }
+  .drop-hint { position: absolute; bottom: 12px; left: 14px; font-size: 11px; color: var(--muted); background: rgba(19,21,27,0.85); padding: 4px 8px; border-radius: 4px; border: 1px solid var(--border); pointer-events: none; }
+  .node-g { cursor: pointer; }
+  .node-ring { fill: #141720; stroke: var(--gold); stroke-width: 2; transition: stroke 0.15s, filter 0.15s; }
+  .node-g.subgraph .node-ring { stroke: var(--cyan); stroke-dasharray: 4 3; }
+  .node-g.active .node-ring { stroke: #fff; filter: drop-shadow(0 0 8px rgba(245,185,66,0.9)); }
+  .node-g.error .node-ring { stroke: var(--crimson); filter: drop-shadow(0 0 8px rgba(239,68,68,0.85)); }
+  .wire { fill: none; stroke: #3a4052; stroke-width: 2; transition: stroke 0.15s, stroke-width 0.15s; }
+  .wire.past { stroke: rgba(245,185,66,0.55); }
+  .wire.active { stroke: var(--gold); stroke-width: 3.2; filter: drop-shadow(0 0 6px rgba(245,185,66,0.8)); }
+  .wire.error { stroke: var(--crimson); stroke-width: 3; }
+  .port-lbl { fill: var(--muted); font-size: 10px; pointer-events: none; }
+  .node-id { fill: var(--text); font-size: 12px; font-weight: 700; text-anchor: middle; pointer-events: none; }
+  .node-kind { fill: var(--gold); font-size: 10px; text-anchor: middle; pointer-events: none; }
+  .node-g.subgraph .node-kind { fill: var(--cyan); }
+</style>
+</head>
+<body>
+<div class="app">
+  <header>
+    <span class="brand">unit-blood</span>
+    <div class="crumb" id="crumb"></div>
+    <span class="spacer"></span>
+    <label class="btn">Load .viz.json <input type="file" id="fileInput" accept=".json" hidden /></label>
+    <button class="btn" id="btnDemo">Pip Swarm Demo</button>
+    <button class="btn" id="btnErrDemo">Error Wire Demo</button>
+    <button class="btn" id="btnFit">Reset View</button>
+  </header>
+
+  <div class="canvas-wrap" id="dropZone">
+    <svg id="svg" viewBox="0 0 960 560">
+      <defs>
+        <marker id="arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M 0 1 L 10 5 L 0 9 z" fill="#6b7280" />
+        </marker>
+        <marker id="arr-gold" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M 0 1 L 10 5 L 0 9 z" fill="#f5b942" />
+        </marker>
+        <marker id="arr-err" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M 0 1 L 10 5 L 0 9 z" fill="#ef4444" />
+        </marker>
+      </defs>
+      <g id="viewport"></g>
+    </svg>
+    <div class="drop-hint">Drag nodes · Scroll to zoom · Click cyan subgraph node to zoom inside · Drop any <code>.viz.json</code></div>
+  </div>
+
+  <aside>
+    <div class="panel-sec">
+      <h3>Outputs</h3>
+      <div class="kv" id="outputsBox"></div>
+    </div>
+    <div class="panel-sec">
+      <h3>Inspector</h3>
+      <div class="kv" id="inspectorBox">Click any node or trace tick to inspect ports and values.</div>
+    </div>
+    <div class="panel-sec" style="padding-bottom:6px;border-bottom:none;"><h3>Live Wire Trace</h3></div>
+    <div class="trace-list" id="traceList"></div>
+  </aside>
+
+  <footer>
+    <button class="btn" id="btnPlay">Play</button>
+    <button class="btn" id="btnPrev">Prev</button>
+    <button class="btn" id="btnNext">Next</button>
+    <input type="range" id="tickSlider" min="0" max="9" value="9" />
+    <span id="tickLabel">tick 9 / 9</span>
+  </footer>
+</div>
+
+<script>
+const PIP_SWARM_VIZ = {
+  graph: {
+    name: "pip_daughter_3layer_swarm",
+    nodes: [
+      { id: "col1", kind: "const", params: { value: { Tensor: { id: "col1_logits", shape: [4], data: [2.4, 0.5, 0.1, -0.3] } } } },
+      { id: "col2", kind: "const", params: { value: { Tensor: { id: "col2_logits", shape: [4], data: [0.2, 2.6, 0.1, -0.1] } } } },
+      { id: "soft1", kind: "softmax", params: {} },
+      { id: "soft2", kind: "softmax", params: {} },
+      { id: "bus", kind: "jsd_gate", params: { threshold: { Float: { v: 0.08 } } } },
+      { id: "alarm", kind: "subgraph", subgraph: "alarm_normalizer", params: {} },
+      { id: "query", kind: "const", params: { value: { Text: { v: "ark:seed" } } } },
+      { id: "yates", kind: "yates_lookup", params: { "mem:ark:seed": { Text: { v: "pip_v8_d512_q4400" } }, "mem:daughter": { Text: { v: "eim1_step400_2.4mb" } } } }
+    ],
+    wires: [
+      { from_node: "col1", from_port: "out", to_node: "soft1", to_port: "in" },
+      { from_node: "col2", from_port: "out", to_node: "soft2", to_port: "in" },
+      { from_node: "soft1", from_port: "out", to_node: "bus", to_port: "p" },
+      { from_node: "soft2", from_port: "out", to_node: "bus", to_port: "q" },
+      { from_node: "bus", from_port: "jsd", to_node: "alarm", to_port: "raw_jsd" },
+      { from_node: "query", from_port: "out", to_node: "yates", to_port: "key" }
+    ],
+    subgraphs: {
+      alarm_normalizer: {
+        name: "alarm_normalizer",
+        nodes: [
+          { id: "raw_jsd", kind: "identity", params: {} },
+          { id: "boost", kind: "scale", params: { factor: { Float: { v: 2.0 } } } },
+          { id: "norm", kind: "clamp", params: { lo: { Float: { v: 0.0 } }, hi: { Float: { v: 1.0 } } } }
+        ],
+        wires: [
+          { from_node: "raw_jsd", from_port: "out", to_node: "boost", to_port: "in" },
+          { from_node: "boost", from_port: "out", to_node: "norm", to_port: "in" }
+        ],
+        subgraphs: {},
+        outputs: ["norm.out"]
+      }
+    },
+    outputs: ["bus.jsd", "bus.shifted", "bus.delta_vec", "alarm.norm.out", "yates.hit", "yates.val"]
+  },
+  result: {
+    outputs: {
+      "bus.jsd": { Float: { v: 0.311763 } },
+      "bus.shifted": { Bool: { v: true } },
+      "bus.delta_vec": { Tensor: { id: "bus_delta", shape: [4], data: [0.695, -0.713, 0.008, 0.010] } },
+      "alarm.norm.out": { Float: { v: 0.623526 } },
+      "yates.hit": { Bool: { v: true } },
+      "yates.val": { Text: { v: "pip_v8_d512_q4400" } }
+    },
+    trace: [
+      { tick: 1, from_node: "$seed", from_port: "value", to_node: "col1", to_port: "trigger", value: { Tensor: { id: "col1_logits", data: [2.4, 0.5, 0.1, -0.3] } } },
+      { tick: 2, from_node: "$seed", from_port: "value", to_node: "col2", to_port: "trigger", value: { Tensor: { id: "col2_logits", data: [0.2, 2.6, 0.1, -0.1] } } },
+      { tick: 3, from_node: "$seed", from_port: "value", to_node: "query", to_port: "trigger", value: { Text: { v: "ark:seed" } } },
+      { tick: 4, from_node: "col1", from_port: "out", to_node: "soft1", to_port: "in", value: { Tensor: { id: "col1_logits", data: [2.4, 0.5, 0.1, -0.3] } } },
+      { tick: 5, from_node: "col2", from_port: "out", to_node: "soft2", to_port: "in", value: { Tensor: { id: "col2_logits", data: [0.2, 2.6, 0.1, -0.1] } } },
+      { tick: 6, from_node: "query", from_port: "out", to_node: "yates", to_port: "key", value: { Text: { v: "ark:seed" } } },
+      { tick: 7, from_node: "soft1", from_port: "out", to_node: "bus", to_port: "p", value: { Tensor: { id: "col1_logits_probs", data: [0.781, 0.117, 0.078, 0.052] } } },
+      { tick: 8, from_node: "soft2", from_port: "out", to_node: "bus", to_port: "q", value: { Tensor: { id: "col2_logits_probs", data: [0.086, 0.830, 0.070, 0.042] } } },
+      { tick: 9, from_node: "bus", from_port: "jsd", to_node: "alarm", to_port: "raw_jsd", value: { Float: { v: 0.311763 } } }
+    ],
+    ticks: 9,
+    errors: []
+  }
+};
+
+const ERROR_WIRE_VIZ = {
+  graph: {
+    name: "live_error_wire_demo",
+    nodes: [
+      { id: "bad_in", kind: "const", params: { value: { Text: { v: "not_a_number" } } } },
+      { id: "good_in", kind: "const", params: { value: { Float: { v: 5.0 } } } },
+      { id: "sum", kind: "add", params: {} },
+      { id: "downstream", kind: "scale", params: { factor: { Float: { v: 2.0 } } } }
+    ],
+    wires: [
+      { from_node: "bad_in", from_port: "out", to_node: "sum", to_port: "a" },
+      { from_node: "good_in", from_port: "out", to_node: "sum", to_port: "b" },
+      { from_node: "sum", from_port: "out", to_node: "downstream", to_port: "in" }
+    ],
+    subgraphs: {},
+    outputs: ["downstream.out"]
+  },
+  result: {
+    outputs: { "downstream.out": { Error: { msg: "add expects numeric inputs a, b" } } },
+    trace: [
+      { tick: 1, from_node: "$seed", from_port: "value", to_node: "bad_in", to_port: "trigger", value: { Text: { v: "not_a_number" } } },
+      { tick: 2, from_node: "$seed", from_port: "value", to_node: "good_in", to_port: "trigger", value: { Float: { v: 5.0 } } },
+      { tick: 3, from_node: "bad_in", from_port: "out", to_node: "sum", to_port: "a", value: { Text: { v: "not_a_number" } } },
+      { tick: 4, from_node: "good_in", from_port: "out", to_node: "sum", to_port: "b", value: { Float: { v: 5.0 } } },
+      { tick: 5, from_node: "sum", from_port: "out", to_node: "downstream", to_port: "in", value: { Error: { msg: "add expects numeric inputs a, b" } } }
+    ],
+    ticks: 5,
+    errors: ["downstream.out: add expects numeric inputs a, b"]
+  }
+};
+
+let state = { root: PIP_SWARM_VIZ, stack: [], tick: 9, timer: null, pos: {}, pan: { x: 0, y: 0, k: 1 } };
+
+function fmtVal(v) {
+  if (v == null) return "()";
+  if (typeof v !== "object") return String(v);
+  if ("Float" in v) return Number(v.Float.v).toFixed(4);
+  if ("Int" in v) return String(v.Int.v);
+  if ("Bool" in v) return String(v.Bool.v);
+  if ("Text" in v) return `"${v.Text.v}"`;
+  if ("Error" in v) return `ERR(${v.Error.msg})`;
+  if ("Tensor" in v) {
+    const t = v.Tensor.v || v.Tensor;
+    return `Tensor(${t.id || ""}, [${(t.data || []).map(x => Number(x).toFixed(2)).join(", ")}])`;
+  }
+  return JSON.stringify(v);
+}
+function isErrVal(v) { return v && typeof v === "object" && "Error" in v; }
+
+function currentGraph() {
+  let g = state.root.graph;
+  for (const name of state.stack) g = (state.root.graph.subgraphs || {})[name] || g;
+  return g;
+}
+
+function layoutGraph(g) {
+  const depth = {};
+  for (const n of g.nodes) depth[n.id] = 0;
+  for (let pass = 0; pass < g.nodes.length + 2; pass++) {
+    for (const w of g.wires) {
+      if ((depth[w.to_node] || 0) <= (depth[w.from_node] || 0)) {
+        depth[w.to_node] = (depth[w.from_node] || 0) + 1;
+      }
+    }
+  }
+  const cols = {};
+  for (const n of g.nodes) {
+    const d = depth[n.id] || 0;
+    (cols[d] = cols[d] || []).push(n.id);
+  }
+  const maxD = Math.max(0, ...Object.keys(cols).map(Number));
+  const pos = {};
+  const colSpan = Math.min(220, 760 / Math.max(1, maxD));
+  for (const [dStr, ids] of Object.entries(cols)) {
+    const d = Number(dStr);
+    const x = 110 + d * colSpan;
+    const stepY = 460 / (ids.length + 1);
+    ids.forEach((id, idx) => { pos[id] = { x, y: 50 + stepY * (idx + 1) }; });
+  }
+  return pos;
+}
+
+function loadPayload(payload) {
+  stopPlay();
+  state.root = payload.graph ? payload : { graph: payload, result: { outputs: {}, trace: [], ticks: 0, errors: [] } };
+  state.stack = [];
+  state.tick = (state.root.result.trace || []).length;
+  state.pos = layoutGraph(currentGraph());
+  state.pan = { x: 0, y: 0, k: 1 };
+  render();
+}
+
+function stopPlay() {
+  if (state.timer) { clearInterval(state.timer); state.timer = null; }
+  document.getElementById("btnPlay").textContent = "Play";
+  document.getElementById("btnPlay").classList.remove("active");
+}
+
+function render() {
+  const g = currentGraph();
+  const trace = state.stack.length === 0 ? (state.root.result.trace || []) : [];
+  const maxT = trace.length;
+  const slider = document.getElementById("tickSlider");
+  slider.max = maxT;
+  slider.value = Math.min(state.tick, maxT);
+  document.getElementById("tickLabel").textContent = `tick ${Math.min(state.tick, maxT)} / ${maxT}`;
+
+  // Breadcrumb
+  const crumb = document.getElementById("crumb");
+  crumb.innerHTML = "";
+  const rootBtn = document.createElement("button");
+  rootBtn.textContent = state.root.graph.name;
+  rootBtn.onclick = () => { state.stack = []; state.pos = layoutGraph(currentGraph()); render(); };
+  crumb.appendChild(rootBtn);
+  state.stack.forEach((s, i) => {
+    const sep = document.createElement("span"); sep.textContent = "›"; crumb.appendChild(sep);
+    const b = document.createElement("button"); b.textContent = s;
+    b.onclick = () => { state.stack = state.stack.slice(0, i + 1); state.pos = layoutGraph(currentGraph()); render(); };
+    crumb.appendChild(b);
+  });
+
+  // Outputs
+  const outBox = document.getElementById("outputsBox");
+  const outs = state.root.result.outputs || {};
+  outBox.innerHTML = Object.entries(outs).map(([k, v]) =>
+    `<div><span class="k">${k}</span> = <span class="${isErrVal(v) ? "err" : "ok"}">${fmtVal(v)}</span></div>`
+  ).join("") || `<span style="color:var(--muted)">No outputs recorded</span>`;
+
+  // Trace list
+  const tList = document.getElementById("traceList");
+  tList.innerHTML = "";
+  trace.forEach((ev, idx) => {
+    const t = idx + 1;
+    const div = document.createElement("div");
+    div.className = "trace-item" + (t === state.tick ? " active" : t < state.tick ? " past" : "") + (isErrVal(ev.value) ? " err" : "");
+    div.textContent = `[#${t}] ${ev.from_node}.${ev.from_port} -> ${ev.to_node}.${ev.to_port} : ${fmtVal(ev.value)}`;
+    div.onclick = () => { stopPlay(); state.tick = t; inspectEvent(ev); render(); };
+    tList.appendChild(div);
+  });
+
+  // SVG viewport
+  const vp = document.getElementById("viewport");
+  vp.setAttribute("transform", `translate(${state.pan.x},${state.pan.y}) scale(${state.pan.k})`);
+  vp.innerHTML = "";
+
+  const activeEv = trace[state.tick - 1] || null;
+  const pastEvents = trace.slice(0, state.tick);
+
+  // Wires
+  for (const w of g.wires) {
+    const a = state.pos[w.from_node], b = state.pos[w.to_node];
+    if (!a || !b) continue;
+    const isAct = activeEv && activeEv.from_node === w.from_node && activeEv.to_node === w.to_node && activeEv.from_port === w.from_port;
+    const matched = pastEvents.filter(e => e.from_node === w.from_node && e.to_node === w.to_node && e.from_port === w.from_port);
+    const hasErr = matched.some(e => isErrVal(e.value));
+    const dx = Math.max(40, Math.abs(b.x - a.x) * 0.45);
+    const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
+    path.setAttribute("d", `M ${a.x + 34} ${a.y} C ${a.x + 34 + dx} ${a.y}, ${b.x - 34 - dx} ${b.y}, ${b.x - 36} ${b.y}`);
+    path.setAttribute("class", "wire" + (hasErr ? " error" : isAct ? " active" : matched.length ? " past" : ""));
+    path.setAttribute("marker-end", hasErr ? "url(#arr-err)" : (isAct || matched.length) ? "url(#arr-gold)" : "url(#arr)");
+    vp.appendChild(path);
+
+    const lbl = document.createElementNS("http://www.w3.org/2000/svg", "text");
+    lbl.setAttribute("x", (a.x + b.x) / 2);
+    lbl.setAttribute("y", (a.y + b.y) / 2 - 6);
+    lbl.setAttribute("text-anchor", "middle");
+    lbl.setAttribute("class", "port-lbl");
+    lbl.textContent = `${w.from_port} → ${w.to_port}`;
+    vp.appendChild(lbl);
+  }
+
+  // Nodes
+  for (const n of g.nodes) {
+    const p = state.pos[n.id];
+    if (!p) continue;
+    const grp = document.createElementNS("http://www.w3.org/2000/svg", "g");
+    const isAct = activeEv && activeEv.to_node === n.id;
+    const hasErr = pastEvents.some(e => (e.to_node === n.id || e.from_node === n.id) && isErrVal(e.value));
+    grp.setAttribute("transform", `translate(${p.x},${p.y})`);
+    grp.setAttribute("class", "node-g" + (n.kind === "subgraph" ? " subgraph" : "") + (hasErr ? " error" : isAct ? " active" : ""));
+
+    const circle = document.createElementNS("http://www.w3.org/2000/svg", "circle");
+    circle.setAttribute("r", 34);
+    circle.setAttribute("class", "node-ring");
+    grp.appendChild(circle);
+
+    const t1 = document.createElementNS("http://www.w3.org/2000/svg", "text");
+    t1.setAttribute("y", -2); t1.setAttribute("class", "node-id"); t1.textContent = n.id;
+    grp.appendChild(t1);
+
+    const t2 = document.createElementNS("http://www.w3.org/2000/svg", "text");
+    t2.setAttribute("y", 14); t2.setAttribute("class", "node-kind");
+    t2.textContent = n.kind === "subgraph" ? `⊕ ${n.subgraph}` : n.kind;
+    grp.appendChild(t2);
+
+    // Drag & click
+    let moved = false;
+    grp.onmousedown = (e) => {
+      e.stopPropagation();
+      moved = false;
+      const startX = e.clientX, startY = e.clientY, ox = p.x, oy = p.y;
+      const onMove = (ev) => {
+        if (Math.hypot(ev.clientX - startX, ev.clientY - startY) > 4) moved = true;
+        p.x = ox + (ev.clientX - startX) / state.pan.k;
+        p.y = oy + (ev.clientY - startY) / state.pan.k;
+        render();
+      };
+      const onUp = () => {
+        window.removeEventListener("mousemove", onMove);
+        window.removeEventListener("mouseup", onUp);
+        if (!moved) {
+          inspectNode(n);
+          if (n.kind === "subgraph" && (state.root.graph.subgraphs || {})[n.subgraph]) {
+            state.stack.push(n.subgraph);
+            state.pos = layoutGraph(currentGraph());
+            render();
+          }
+        }
+      };
+      window.addEventListener("mousemove", onMove);
+      window.addEventListener("mouseup", onUp);
+    };
+    vp.appendChild(grp);
+  }
+}
+
+function inspectNode(n) {
+  const box = document.getElementById("inspectorBox");
+  const params = Object.entries(n.params || {}).map(([k, v]) => `<div>  <span class="k">${k}</span>: ${fmtVal(v)}</div>`).join("");
+  box.innerHTML = `<div><b>${n.id}</b> (${n.kind}${n.subgraph ? " → " + n.subgraph : ""})</div>` +
+    (params || `<div style="color:var(--muted)">No static params</div>`);
+}
+
+function inspectEvent(ev) {
+  const box = document.getElementById("inspectorBox");
+  box.innerHTML = `<div><b>Tick #${ev.tick}</b></div><div>${ev.from_node}.${ev.from_port} → ${ev.to_node}.${ev.to_port}</div><div class="${isErrVal(ev.value) ? "err" : "ok"}">${fmtVal(ev.value)}</div>`;
+}
+
+// Pan & zoom SVG
+const svg = document.getElementById("svg");
+svg.onmousedown = (e) => {
+  const sx = e.clientX, sy = e.clientY, ox = state.pan.x, oy = state.pan.y;
+  const onMove = (ev) => { state.pan.x = ox + (ev.clientX - sx); state.pan.y = oy + (ev.clientY - sy); render(); };
+  const onUp = () => { window.removeEventListener("mousemove", onMove); window.removeEventListener("mouseup", onUp); };
+  window.addEventListener("mousemove", onMove);
+  window.addEventListener("mouseup", onUp);
+};
+svg.onwheel = (e) => {
+  e.preventDefault();
+  const f = e.deltaY < 0 ? 1.08 : 0.92;
+  state.pan.k = Math.max(0.4, Math.min(2.5, state.pan.k * f));
+  render();
+};
+
+// Controls
+document.getElementById("tickSlider").oninput = (e) => { stopPlay(); state.tick = Number(e.target.value); render(); };
+document.getElementById("btnPrev").onclick = () => { stopPlay(); state.tick = Math.max(0, state.tick - 1); render(); };
+document.getElementById("btnNext").onclick = () => { stopPlay(); state.tick = Math.min((state.root.result.trace || []).length, state.tick + 1); render(); };
+document.getElementById("btnPlay").onclick = () => {
+  if (state.timer) { stopPlay(); return; }
+  const maxT = (state.root.result.trace || []).length;
+  if (state.tick >= maxT) state.tick = 0;
+  document.getElementById("btnPlay").textContent = "Pause";
+  document.getElementById("btnPlay").classList.add("active");
+  state.timer = setInterval(() => {
+    state.tick++;
+    render();
+    if (state.tick >= maxT) stopPlay();
+  }, 550);
+};
+document.getElementById("btnDemo").onclick = () => loadPayload(PIP_SWARM_VIZ);
+document.getElementById("btnErrDemo").onclick = () => loadPayload(ERROR_WIRE_VIZ);
+document.getElementById("btnFit").onclick = () => { state.pan = { x: 0, y: 0, k: 1 }; state.pos = layoutGraph(currentGraph()); render(); };
+document.getElementById("fileInput").onchange = (e) => {
+  const f = e.target.files[0]; if (!f) return;
+  f.text().then(t => loadPayload(JSON.parse(t)));
+};
+const dz = document.getElementById("dropZone");
+dz.ondragover = (e) => e.preventDefault();
+dz.ondrop = (e) => {
+  e.preventDefault();
+  const f = e.dataTransfer.files[0]; if (!f) return;
+  f.text().then(t => loadPayload(JSON.parse(t)));
+};
+
+loadPayload(PIP_SWARM_VIZ);
+</script>
+</body>
+</html>

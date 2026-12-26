@@ -1,0 +1,185 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-AO-1.0
+// Rights-Reserved: TDM reserved under EU 2019/790 Art. 4(3), subject to LICENSE
+
+namespace unit_blood
+
+test "reactive MIMO math graph with fan-out and fan-in" {
+    let pa: Map<str, Value> = Map.new()
+    pa.insert("value", .Float { v: 3.0 })
+    let pb: Map<str, Value> = Map.new()
+    pb.insert("value", .Float { v: 4.0 })
+    let ps: Map<str, Value> = Map.new()
+    ps.insert("factor", .Float { v: 10.0 })
+
+    let g = GraphSpec {
+        name: "math_mimo",
+        nodes: [
+            NodeSpec { id: "a", kind: "const", params: move pa },
+            NodeSpec { id: "b", kind: "const", params: move pb },
+            NodeSpec { id: "sum", kind: "add" },
+            NodeSpec { id: "prod", kind: "mul" },
+            NodeSpec { id: "scaled", kind: "scale", params: move ps },
+        ],
+        wires: [
+            WireSpec { from_node: "a", from_port: "out", to_node: "sum", to_port: "a" },
+            WireSpec { from_node: "b", from_port: "out", to_node: "sum", to_port: "b" },
+            WireSpec { from_node: "a", from_port: "out", to_node: "prod", to_port: "a" },
+            WireSpec { from_node: "b", from_port: "out", to_node: "prod", to_port: "b" },
+            WireSpec { from_node: "sum", from_port: "out", to_node: "scaled", to_port: "in" },
+        ],
+        outputs: ["sum.out", "prod.out", "scaled.out"],
+    }
+
+    let rt = Runtime.new(move g, 64)?
+    rt.seed_consts()
+    let res = rt.run_pure()?
+    assert res.outputs.lookup("sum.out") == .Some(.Float { v: 7.0 })
+    assert res.outputs.lookup("prod.out") == .Some(.Float { v: 12.0 })
+    assert res.outputs.lookup("scaled.out") == .Some(.Float { v: 70.0 })
+    assert res.errors.is_empty()
+}
+
+test "pip daughter 3-layer swarm graph runs JSD gate, Yates lookup, and nested subgraph" {
+    let g = pip_swarm_demo_graph()
+    let rt = Runtime.new(move g, 256)?
+    rt.seed_consts()
+    let res = rt.run_pure()?
+
+    assert res.outputs.lookup("bus.shifted") == .Some(.Bool { v: true })
+    assert res.outputs.lookup("yates.hit") == .Some(.Bool { v: true })
+    assert res.outputs.lookup("yates.val") == .Some(.Text { v: "pip_v8_d512_q4400" })
+    assert res.errors.is_empty()
+
+    let .Some(.Float { v: jsd }) = res.outputs.lookup("bus.jsd") else {
+        assert false
+        return
+    }
+    assert jsd > 0.2 && jsd < 0.7
+
+    let .Some(.Float { v: alarm }) = res.outputs.lookup("alarm.norm.out") else {
+        assert false
+        return
+    }
+    assert alarm > 0.4 && alarm <= 1.0
+}
+
+test "JSON round-trip preserves full GraphSpec including nested subgraphs" {
+    let orig = pip_swarm_demo_graph()
+    let text = encode_graph_pretty(orig)
+    let decoded = decode_graph(text)?
+    assert decoded.name == "pip_daughter_3layer_swarm"
+    assert decoded.nodes.len() == 8
+    assert decoded.wires.len() == 6
+    assert decoded.subgraphs.contains("alarm_normalizer")
+
+    let rt = Runtime.new(move decoded, 256)?
+    rt.seed_consts()
+    let res = rt.run_pure()?
+    assert res.outputs.lookup("yates.val") == .Some(.Text { v: "pip_v8_d512_q4400" })
+}
+
+test "live error wire propagates cleanly without crashing graph" {
+    let bad: Map<str, Value> = Map.new()
+    bad.insert("value", .Text { v: "not_a_number" })
+    let good: Map<str, Value> = Map.new()
+    good.insert("value", .Float { v: 5.0 })
+
+    let g = GraphSpec {
+        name: "error_wire",
+        nodes: [
+            NodeSpec { id: "a", kind: "const", params: move bad },
+            NodeSpec { id: "b", kind: "const", params: move good },
+            NodeSpec { id: "sum", kind: "add" },
+            NodeSpec { id: "down", kind: "scale" },
+        ],
+        wires: [
+            WireSpec { from_node: "a", from_port: "out", to_node: "sum", to_port: "a" },
+            WireSpec { from_node: "b", from_port: "out", to_node: "sum", to_port: "b" },
+            WireSpec { from_node: "sum", from_port: "out", to_node: "down", to_port: "in" },
+        ],
+        outputs: ["down.out"],
+    }
+
+    let rt = Runtime.new(move g, 64)?
+    rt.seed_consts()
+    let res = rt.run_pure()?
+    assert res.errors.len() == 1
+    let .Some(v) = res.outputs.lookup("down.out") else {
+        assert false
+        return
+    }
+    assert v.is_error()
+}
+
+test "validator catches unknown kind and missing wire endpoints" {
+    let bad_kind = GraphSpec {
+        name: "bad_kind",
+        nodes: [NodeSpec { id: "x", kind: "warp_drive" }],
+    }
+    let saw_unknown = try {
+        validate_graph(bad_kind)?
+        false
+    } catch {
+        GraphError.UnknownKind { .. } => true
+        _ => false
+    }
+    assert saw_unknown
+
+    let dangling = GraphSpec {
+        name: "dangling",
+        nodes: [NodeSpec { id: "x", kind: "const" }],
+        wires: [WireSpec { from_node: "x", from_port: "out", to_node: "ghost", to_port: "in" }],
+    }
+    let saw_missing = try {
+        validate_graph(dangling)?
+        false
+    } catch {
+        GraphError.MissingNode { .. } => true
+        _ => false
+    }
+    assert saw_missing
+}
+
+test "step budget guards cyclic feedback wires" {
+    let p: Map<str, Value> = Map.new()
+    p.insert("value", .Float { v: 1.0 })
+    let g = GraphSpec {
+        name: "feedback_loop",
+        nodes: [
+            NodeSpec { id: "seed", kind: "const", params: move p },
+            NodeSpec { id: "loop_id", kind: "identity" },
+        ],
+        wires: [
+            WireSpec { from_node: "seed", from_port: "out", to_node: "loop_id", to_port: "in" },
+            WireSpec { from_node: "loop_id", from_port: "out", to_node: "loop_id", to_port: "in" },
+        ],
+        outputs: ["loop_id.out"],
+    }
+    let rt = Runtime.new(move g, 16)?
+    rt.seed_consts()
+    let tripped = try {
+        let _ = rt.run_pure()?
+        false
+    } catch {
+        GraphError.StepBudgetExceeded { .. } => true
+        _ => false
+    }
+    assert tripped
+}
+
+test "CLI emit-demo, validate, run, and viz work end-to-end under isolated MemFs" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Process.Test } {
+        assert run_cli(["emit-demo", "/demo.unit.json"]) == 0
+        assert run_cli(["validate", "/demo.unit.json"]) == 0
+        assert run_cli(["run", "/demo.unit.json"]) == 0
+        assert run_cli(["viz", "/demo.unit.json", "/demo.viz.json"]) == 0
+        let viz_json = std.sys.Fs.read_text("/demo.viz.json")?
+        assert viz_json.contains("\"pip_daughter_3layer_swarm\"")
+        assert viz_json.contains("\"trace\"")
+        assert viz_json.contains("\"alarm_normalizer\"")
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("OK: pip_daughter_3layer_swarm")
+        assert out.contains("yates.val = \"pip_v8_d512_q4400\"")
+        assert out.contains("bus.shifted = true")
+    }
+}

@@ -1,0 +1,800 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-AO-1.0
+// Rights-Reserved: TDM reserved under EU 2019/790 Art. 4(3), subject to LICENSE
+
+namespace unit_blood
+
+@derive(std.Json, Eq)
+pub struct TensorVal {
+    pub id: str = ""
+    pub shape: Vec<u64> = []
+    pub data: Vec<f64> = []
+}
+
+@derive(std.Json, Eq)
+pub enum Value {
+    Unit,
+    Bool { v: bool },
+    Int { v: i64 },
+    Float { v: f64 },
+    Text { v: str },
+    Tensor { v: TensorVal },
+    Error { msg: str },
+}
+
+@derive(std.Json)
+pub struct NodeSpec {
+    pub id: str
+    pub kind: str
+    pub params: Map<str, Value> = Map.new()
+    pub subgraph: str = ""
+}
+
+@derive(std.Json)
+pub struct WireSpec {
+    pub from_node: str
+    pub from_port: str
+    pub to_node: str
+    pub to_port: str
+}
+
+@derive(std.Json)
+pub struct GraphSpec {
+    pub name: str
+    pub version: str = "1"
+    pub nodes: Vec<NodeSpec> = []
+    pub wires: Vec<WireSpec> = []
+    pub subgraphs: Map<str, GraphSpec> = Map.new()
+    pub inputs: Vec<str> = []
+    pub outputs: Vec<str> = []
+}
+
+@derive(std.Json)
+pub struct WireEvent {
+    pub tick: u64
+    pub from_node: str
+    pub from_port: str
+    pub to_node: str
+    pub to_port: str
+    pub value: Value
+}
+
+pub enum GraphError {
+    DuplicateNode { id: str },
+    UnknownKind { node: str, kind: str },
+    MissingNode { node: str },
+    MissingSubgraph { node: str, name: str },
+    SubgraphCycle { name: str },
+    StepBudgetExceeded { limit: u64 },
+    BadJson { detail: str },
+}
+
+pub fn Value.is_error(v: Value) -> bool {
+    match v {
+        .Error { .. } => true
+        _ => false
+    }
+}
+
+pub fn Value.as_f64(v: Value) -> Option<f64> {
+    match v {
+        .Float { v: x } => .Some(x)
+        .Int { v: x } => .Some(x.to_f64())
+        _ => .None
+    }
+}
+
+pub fn Value.as_text(v: Value) -> Option<str> {
+    match v {
+        .Text { v: s } => .Some(s.clone())
+        _ => .None
+    }
+}
+
+pub fn Value.summary(v: Value) -> str {
+    match v {
+        .Unit => "()"
+        .Bool { v: b } => if b { "true" } else { "false" }
+        .Int { v: x } => "$x"
+        .Float { v: x } => "$x"
+        .Text { v: s } => "\"$s\""
+        .Tensor { v: t } => "Tensor(${t.id}, len=${t.data.len()})"
+        .Error { msg } => "ERR($msg)"
+    }
+}
+
+priv fn is_known_kind(kind: str) -> bool {
+    kind == "const"
+        || kind == "identity"
+        || kind == "add"
+        || kind == "mul"
+        || kind == "scale"
+        || kind == "clamp"
+        || kind == "gate"
+        || kind == "concat"
+        || kind == "softmax"
+        || kind == "dot"
+        || kind == "cosine_sim"
+        || kind == "jsd_gate"
+        || kind == "yates_lookup"
+        || kind == "subgraph"
+        || kind == "exec"
+}
+
+priv fn check_subgraph_cycles(
+    root: GraphSpec,
+    cur_name: str,
+    cur: GraphSpec,
+    mut visiting: Vec<str>,
+) fails { GraphError } {
+    for seen in visiting {
+        if seen == cur_name {
+            fail .SubgraphCycle { name: cur_name.clone() }
+        }
+    }
+    visiting.push(cur_name.clone())
+    for n in cur.nodes {
+        if n.kind == "subgraph" {
+            let .Some(child) = root.subgraphs.get_view(n.subgraph) else {
+                fail .MissingSubgraph { node: n.id.clone(), name: n.subgraph.clone() }
+            }
+            check_subgraph_cycles(root, n.subgraph, child, mut visiting)?
+        }
+    }
+    let _ = visiting.pop() catch { NotFound {} => "" }
+}
+
+pub fn validate_graph(spec: GraphSpec) fails { GraphError } {
+    validate_single(spec, spec)?
+    let visiting: Vec<str> = []
+    check_subgraph_cycles(spec, spec.name, spec, mut visiting)?
+}
+
+priv fn validate_single(root: GraphSpec, g: GraphSpec) fails { GraphError } {
+    let seen: Set<str> = Set.new()
+    for n in g.nodes {
+        if seen.contains(n.id) {
+            fail .DuplicateNode { id: n.id.clone() }
+        }
+        if !is_known_kind(n.kind) {
+            fail .UnknownKind { node: n.id.clone(), kind: n.kind.clone() }
+        }
+        if n.kind == "subgraph" && !root.subgraphs.contains(n.subgraph) {
+            fail .MissingSubgraph { node: n.id.clone(), name: n.subgraph.clone() }
+        }
+        let _ = seen.insert(n.id.clone())
+    }
+    for w in g.wires {
+        if !seen.contains(w.from_node) {
+            fail .MissingNode { node: w.from_node.clone() }
+        }
+        if !seen.contains(w.to_node) {
+            fail .MissingNode { node: w.to_node.clone() }
+        }
+    }
+    for k in g.subgraphs.keys_view() {
+        if g.subgraphs.get_view(k) is .Some(sub) {
+            validate_single(root, sub)?
+        }
+    }
+}
+
+pub fn decode_graph(json_text: str) -> GraphSpec fails { GraphError } {
+    std.json.decode<GraphSpec>(json_text) catch {
+        e => fail .BadJson { detail: e.format() }
+    }
+}
+
+pub fn encode_graph_pretty(spec: GraphSpec) -> str {
+    let buf = std.bytes.Bytes.new()
+    std.json.encode_pretty_into(spec, std.json.PrettyOptions {}, mut buf)
+    buf.to_str() catch { _ => std.json.encode(spec) }
+}
+
+priv struct NodeState {
+    inputs: Map<str, Value>
+    outputs: Map<str, Value>
+}
+
+priv struct PendingMsg {
+    from_node: str
+    from_port: str
+    to_node: str
+    to_port: str
+    value: Value
+}
+
+@derive(std.Json)
+pub struct RunResult {
+    pub outputs: Map<str, Value>
+    pub trace: Vec<WireEvent>
+    pub ticks: u64
+    pub errors: Vec<str>
+}
+
+@derive(std.Json)
+pub struct VizPayload {
+    pub graph: GraphSpec
+    pub result: RunResult
+}
+
+pub fn encode_viz_pretty(payload: VizPayload) -> str {
+    let buf = std.bytes.Bytes.new()
+    std.json.encode_pretty_into(payload, std.json.PrettyOptions {}, mut buf)
+    buf.to_str() catch { _ => std.json.encode(payload) }
+}
+
+pub struct Runtime {
+    pub spec: GraphSpec
+    priv states: Map<str, NodeState>
+    priv queue: Vec<PendingMsg>
+    pub trace: Vec<WireEvent>
+    pub ticks: u64
+    pub max_steps: u64
+}
+
+pub fn Runtime.new(move spec: GraphSpec, max_steps: u64) -> Runtime fails { GraphError } {
+    validate_graph(spec)?
+    let states: Map<str, NodeState> = Map.new()
+    for n in spec.nodes {
+        states.insert(n.id.clone(), NodeState {
+            inputs: Map.new(),
+            outputs: Map.new(),
+        })
+    }
+    Runtime {
+        spec: move spec,
+        states: move states,
+        queue: [],
+        trace: [],
+        ticks: 0,
+        max_steps: max_steps,
+    }
+}
+
+pub fn Runtime.push(mut rt: Runtime, node: str, port: str, move value: Value) {
+    rt.queue.push(PendingMsg {
+        from_node: "$$ext",
+        from_port: port.clone(),
+        to_node: node.clone(),
+        to_port: port.clone(),
+        value: move value,
+    })
+}
+
+pub fn Runtime.seed_consts(mut rt: Runtime) {
+    let seeds: Vec<PendingMsg> = []
+    for n in rt.spec.nodes {
+        if n.kind == "const" {
+            let val = n.params.lookup("value") ?? .Unit
+            seeds.push(PendingMsg {
+                from_node: "$$seed",
+                from_port: "value",
+                to_node: n.id.clone(),
+                to_port: "trigger",
+                value: move val,
+            })
+        }
+    }
+    for s in seeds {
+        rt.queue.push(s.clone())
+    }
+}
+
+priv fn find_node(spec: GraphSpec, id: str) -> Option<NodeSpec> {
+    for n in spec.nodes {
+        if n.id == id {
+            return .Some(n.clone())
+        }
+    }
+    .None
+}
+
+priv fn eval_softmax(xs: Vec<f64>) -> Vec<f64> {
+    if xs.is_empty() {
+        return []
+    }
+    let m = xs[0]
+    for x in xs {
+        if x > m {
+            m = x
+        }
+    }
+    let exps: Vec<f64> = []
+    let sum: f64 = 0.0
+    for x in xs {
+        let e = (x - m).exp()
+        sum += e
+        exps.push(e)
+    }
+    let out: Vec<f64> = []
+    for e in exps {
+        out.push(if sum > 0.0 { e / sum } else { 0.0 })
+    }
+    out
+}
+
+priv fn eval_dot(a: Vec<f64>, b: Vec<f64>) -> Option<f64> {
+    if a.len() != b.len() {
+        return .None
+    }
+    let acc: f64 = 0.0
+    for i in 0..a.len() {
+        acc += a[i] * b[i]
+    }
+    .Some(acc)
+}
+
+priv fn eval_cosine(a: Vec<f64>, b: Vec<f64>) -> Option<f64> {
+    if a.len() != b.len() || a.is_empty() {
+        return .None
+    }
+    let dot: f64 = 0.0
+    let na: f64 = 0.0
+    let nb: f64 = 0.0
+    for i in 0..a.len() {
+        dot += a[i] * b[i]
+        na += a[i] * a[i]
+        nb += b[i] * b[i]
+    }
+    let denom = (na * nb).sqrt()
+    if denom == 0.0 {
+        return .Some(0.0)
+    }
+    .Some(dot / denom)
+}
+
+// Jensen-Shannon divergence (nats) + L2 directional disagreement vector between two distributions
+priv fn eval_jsd_and_delta(p: Vec<f64>, q: Vec<f64>) -> Option<(f64, Vec<f64>)> {
+    if p.len() != q.len() || p.is_empty() {
+        return .None
+    }
+    let eps: f64 = 1.0e-12
+    let jsd: f64 = 0.0
+    let delta: Vec<f64> = []
+    for i in 0..p.len() {
+        let pi = std.f64.max(p[i], eps)
+        let qi = std.f64.max(q[i], eps)
+        let mi = 0.5 * (pi + qi)
+        jsd += 0.5 * (pi * (pi / mi).ln() + qi * (qi / mi).ln())
+        delta.push(p[i] - q[i])
+    }
+    .Some((std.f64.max(jsd, 0.0), move delta))
+}
+
+priv fn eval_pure_node(
+    root: GraphSpec,
+    node: NodeSpec,
+    inputs: Map<str, Value>,
+    max_steps: u64,
+) -> Map<str, Value> fails { GraphError } {
+    let out: Map<str, Value> = Map.new()
+
+    // Propagate upstream wire errors unless node is a gate/identity inspecting errors
+    if node.kind != "identity" {
+        for k in inputs.keys_view() {
+            if inputs.lookup(k) is .Some(v) && v.is_error() {
+                out.insert("out", v.clone())
+                out.insert("error", move v)
+                return out
+            }
+        }
+    }
+
+    if node.kind == "const" {
+        let v = node.params.lookup("value") ?? .Unit
+        out.insert("out", move v)
+        return out
+    }
+
+    if node.kind == "identity" {
+        if inputs.lookup("in") is .Some(v) {
+            out.insert("out", move v)
+        }
+        return out
+    }
+
+    if node.kind == "add" {
+        let .Some(va) = inputs.lookup("a") else { return out }
+        let .Some(vb) = inputs.lookup("b") else { return out }
+        match (va.as_f64(), vb.as_f64()) {
+            (.Some(a), .Some(b)) => out.insert("out", .Float { v: a + b })
+            _ => out.insert("out", .Error { msg: "add expects numeric inputs a, b" })
+        }
+        return out
+    }
+
+    if node.kind == "mul" {
+        let .Some(va) = inputs.lookup("a") else { return out }
+        let .Some(vb) = inputs.lookup("b") else { return out }
+        match (va.as_f64(), vb.as_f64()) {
+            (.Some(a), .Some(b)) => out.insert("out", .Float { v: a * b })
+            _ => out.insert("out", .Error { msg: "mul expects numeric inputs a, b" })
+        }
+        return out
+    }
+
+    if node.kind == "scale" {
+        let .Some(vx) = inputs.lookup("in") else { return out }
+        let factor = (node.params.lookup("factor") ?? .Float { v: 1.0 }).as_f64() ?? 1.0
+        match vx {
+            .Float { v: x } => out.insert("out", .Float { v: x * factor })
+            .Int { v: x } => out.insert("out", .Float { v: x.to_f64() * factor })
+            .Tensor { v: t } => {
+                let scaled: Vec<f64> = []
+                for elem in t.data { scaled.push(elem * factor) }
+                out.insert("out", .Tensor {
+                    v: TensorVal { id: t.id.clone(), shape: t.shape.clone(), data: move scaled },
+                })
+            }
+            _ => out.insert("out", .Error { msg: "scale expects numeric or tensor input" })
+        }
+        return out
+    }
+
+    if node.kind == "clamp" {
+        let .Some(vx) = inputs.lookup("in") else { return out }
+        let lo = (node.params.lookup("lo") ?? .Float { v: 0.0 }).as_f64() ?? 0.0
+        let hi = (node.params.lookup("hi") ?? .Float { v: 1.0 }).as_f64() ?? 1.0
+        if lo > hi {
+            out.insert("out", .Error { msg: "clamp requires lo <= hi" })
+            return out
+        }
+        match vx.as_f64() {
+            .Some(x) => out.insert("out", .Float { v: std.f64.clamp(x, lo, hi) })
+            .None => out.insert("out", .Error { msg: "clamp expects numeric input" })
+        }
+        return out
+    }
+
+    if node.kind == "gate" {
+        let .Some(cond) = inputs.lookup("cond") else { return out }
+        let .Some(val) = inputs.lookup("in") else { return out }
+        let open = match cond {
+            .Bool { v: b } => b
+            .Float { v: x } => x > 0.0
+            .Int { v: x } => x != 0
+            _ => false
+        }
+        if open {
+            out.insert("then", move val)
+        } else {
+            out.insert("else", move val)
+        }
+        return out
+    }
+
+    if node.kind == "concat" {
+        let .Some(va) = inputs.lookup("a") else { return out }
+        let .Some(vb) = inputs.lookup("b") else { return out }
+        let sep = (node.params.lookup("sep") ?? .Text { v: "" }).as_text() ?? ""
+        match (va.as_text(), vb.as_text()) {
+            (.Some(a), .Some(b)) => out.insert("out", .Text { v: "$a$sep$b" })
+            _ => out.insert("out", .Error { msg: "concat expects text inputs a, b" })
+        }
+        return out
+    }
+
+    if node.kind == "softmax" {
+        let .Some(vx) = inputs.lookup("in") else { return out }
+        match vx {
+            .Tensor { v: t } => {
+                let probs = eval_softmax(t.data)
+                out.insert("out", .Tensor {
+                    v: TensorVal { id: "${t.id}_probs", shape: t.shape.clone(), data: move probs },
+                })
+            }
+            _ => out.insert("out", .Error { msg: "softmax expects tensor input" })
+        }
+        return out
+    }
+
+    if node.kind == "dot" {
+        let .Some(va) = inputs.lookup("a") else { return out }
+        let .Some(vb) = inputs.lookup("b") else { return out }
+        match (va, vb) {
+            (.Tensor { v: ta }, .Tensor { v: tb }) => {
+                match eval_dot(ta.data, tb.data) {
+                    .Some(d) => out.insert("out", .Float { v: d })
+                    .None => out.insert("out", .Error { msg: "dot tensor length mismatch" })
+                }
+            }
+            _ => out.insert("out", .Error { msg: "dot expects tensor inputs a, b" })
+        }
+        return out
+    }
+
+    if node.kind == "cosine_sim" {
+        let .Some(va) = inputs.lookup("a") else { return out }
+        let .Some(vb) = inputs.lookup("b") else { return out }
+        match (va, vb) {
+            (.Tensor { v: ta }, .Tensor { v: tb }) => {
+                match eval_cosine(ta.data, tb.data) {
+                    .Some(c) => out.insert("out", .Float { v: c })
+                    .None => out.insert("out", .Error { msg: "cosine_sim tensor length mismatch" })
+                }
+            }
+            _ => out.insert("out", .Error { msg: "cosine_sim expects tensor inputs a, b" })
+        }
+        return out
+    }
+
+    if node.kind == "jsd_gate" {
+        let .Some(vp) = inputs.lookup("p") else { return out }
+        let .Some(vq) = inputs.lookup("q") else { return out }
+        let thresh = (node.params.lookup("threshold") ?? .Float { v: 0.05 }).as_f64() ?? 0.05
+        match (vp, vq) {
+            (.Tensor { v: tp }, .Tensor { v: tq }) => {
+                match eval_jsd_and_delta(tp.data, tq.data) {
+                    .Some((jsd, delta)) => {
+                        let shifted = jsd >= thresh
+                        out.insert("jsd", .Float { v: jsd })
+                        out.insert("shifted", .Bool { v: shifted })
+                        out.insert("delta_vec", .Tensor {
+                            v: TensorVal {
+                                id: "${node.id}_delta",
+                                shape: [delta.len()],
+                                data: move delta,
+                            },
+                        })
+                    }
+                    .None => out.insert("error", .Error { msg: "jsd_gate distribution length mismatch" })
+                }
+            }
+            _ => out.insert("error", .Error { msg: "jsd_gate expects tensor inputs p, q" })
+        }
+        return out
+    }
+
+    if node.kind == "yates_lookup" {
+        let .Some(vkey) = inputs.lookup("key") else { return out }
+        let .Some(key) = vkey.as_text() else {
+            out.insert("error", .Error { msg: "yates_lookup expects text key" })
+            return out
+        }
+        let lookup_key = "mem:$key"
+        match node.params.lookup(lookup_key) {
+            .Some(found) => {
+                out.insert("hit", .Bool { v: true })
+                out.insert("val", move found)
+            }
+            .None => {
+                out.insert("hit", .Bool { v: false })
+                out.insert("miss", .Text { v: move key })
+            }
+        }
+        return out
+    }
+
+    if node.kind == "subgraph" {
+        let .Some(sub_spec) = root.subgraphs.lookup(node.subgraph) else {
+            fail .MissingSubgraph { node: node.id.clone(), name: node.subgraph.clone() }
+        }
+        let sub_rt = Runtime.new(move sub_spec, max_steps)?
+        sub_rt.seed_consts()
+        for port in inputs.keys_view() {
+            if inputs.lookup(port) is .Some(val) {
+                sub_rt.push(port, "in", move val)
+            }
+        }
+        let sub_res = sub_rt.run_pure()?
+        for k in sub_res.outputs.keys_view() {
+            if sub_res.outputs.lookup(k) is .Some(v) {
+                out.insert(k.clone(), move v)
+            }
+        }
+        return out
+    }
+
+    if node.kind == "exec" {
+        out.insert("out", .Error { msg: "exec node requires host Process effect (use run_with_host)" })
+        return out
+    }
+
+    out
+}
+
+priv fn eval_exec_node(node: NodeSpec, inputs: Map<str, Value>) -> Map<str, Value> needs { std.sys.Process } {
+    let out: Map<str, Value> = Map.new()
+    let .Some(prog) = (node.params.lookup("program") ?? .Unit).as_text() else {
+        out.insert("out", .Error { msg: "exec node missing string param 'program'" })
+        return out
+    }
+    let cmd = std.sys.command(prog)
+    if inputs.lookup("arg") is .Some(varg) && varg.as_text() is .Some(a) {
+        std.sys.arg(mut cmd, a)
+    }
+    let res = std.sys.Process.run_status(cmd) catch {
+        e => {
+            out.insert("out", .Error { msg: "exec failed: $e" })
+            return out
+        }
+    }
+    match res.status {
+        .Code { code: 0 } => out.insert("out", .Text { v: res.stdout.trim() })
+        _ => out.insert("out", .Error { msg: "exit ${res.status}: ${res.stderr.trim()}" })
+    }
+    out
+}
+
+priv fn Runtime.apply_outputs(mut rt: Runtime, node_id: str, produced: Map<str, Value>) {
+    let .Some(st) = rt.states.lookup(node_id) else { return }
+    for port in produced.keys_view() {
+        if produced.lookup(port) is .Some(val) {
+            st.outputs.insert(port.clone(), val.clone())
+            for w in rt.spec.wires {
+                if w.from_node == node_id && w.from_port == port {
+                    rt.queue.push(PendingMsg {
+                        from_node: node_id.clone(),
+                        from_port: port.clone(),
+                        to_node: w.to_node.clone(),
+                        to_port: w.to_port.clone(),
+                        value: val.clone(),
+                    })
+                }
+            }
+        }
+    }
+    rt.states.insert(node_id.clone(), move st)
+}
+
+priv fn Runtime.collect_result(rt: Runtime) -> RunResult {
+    let outputs: Map<str, Value> = Map.new()
+    let errors: Vec<str> = []
+    for out_spec in rt.spec.outputs {
+        let dot_pos = out_spec.find(".") catch { NotFound {} => continue }
+        let nid = out_spec[0..dot_pos]
+        let port = out_spec[dot_pos + 1..out_spec.len()]
+        if rt.states.get_view(nid) is .Some(st) && st.outputs.lookup(port) is .Some(v) {
+            if v is .Error { msg } {
+                errors.push("$out_spec: $msg")
+            }
+            outputs.insert(out_spec.clone(), move v)
+        }
+    }
+    RunResult {
+        outputs: move outputs,
+        trace: rt.trace.clone(),
+        ticks: rt.ticks,
+        errors: move errors,
+    }
+}
+
+// Pure reactive execution: zero OS/network/process effects required
+pub fn Runtime.run_pure(mut rt: Runtime) -> RunResult fails { GraphError } {
+    let cursor: u64 = 0
+    while cursor < rt.queue.len() {
+        if rt.ticks >= rt.max_steps {
+            fail .StepBudgetExceeded { limit: rt.max_steps }
+        }
+        let msg = rt.queue[cursor].clone()
+        cursor += 1
+        rt.ticks += 1
+        rt.trace.push(WireEvent {
+            tick: rt.ticks,
+            from_node: msg.from_node.clone(),
+            from_port: msg.from_port.clone(),
+            to_node: msg.to_node.clone(),
+            to_port: msg.to_port.clone(),
+            value: msg.value.clone(),
+        })
+
+        let .Some(node) = find_node(rt.spec, msg.to_node) else { continue }
+        let .Some(st) = rt.states.lookup(msg.to_node) else { continue }
+        st.inputs.insert(msg.to_port.clone(), msg.value.clone())
+        let snapshot = st.inputs.clone()
+        rt.states.insert(msg.to_node.clone(), move st)
+
+        let produced = eval_pure_node(rt.spec, node, snapshot, rt.max_steps)?
+        rt.apply_outputs(msg.to_node, produced)
+    }
+    rt.collect_result()
+}
+
+// Host-bridged execution: unlocks typed-effect `exec` nodes for Metal/C++/Python bridges
+pub fn Runtime.run_with_host(mut rt: Runtime) -> RunResult needs { std.sys.Process } fails { GraphError } {
+    let cursor: u64 = 0
+    while cursor < rt.queue.len() {
+        if rt.ticks >= rt.max_steps {
+            fail .StepBudgetExceeded { limit: rt.max_steps }
+        }
+        let msg = rt.queue[cursor].clone()
+        cursor += 1
+        rt.ticks += 1
+        rt.trace.push(WireEvent {
+            tick: rt.ticks,
+            from_node: msg.from_node.clone(),
+            from_port: msg.from_port.clone(),
+            to_node: msg.to_node.clone(),
+            to_port: msg.to_port.clone(),
+            value: msg.value.clone(),
+        })
+
+        let .Some(node) = find_node(rt.spec, msg.to_node) else { continue }
+        let .Some(st) = rt.states.lookup(msg.to_node) else { continue }
+        st.inputs.insert(msg.to_port.clone(), msg.value.clone())
+        let snapshot = st.inputs.clone()
+        rt.states.insert(msg.to_node.clone(), move st)
+
+        let produced = if node.kind == "exec" {
+            eval_exec_node(node, snapshot)
+        } else {
+            eval_pure_node(rt.spec, node, snapshot, rt.max_steps)?
+        }
+        rt.apply_outputs(msg.to_node, produced)
+    }
+    rt.collect_result()
+}
+
+// Built-in reference graph modeling Pip / Daughter 3-layer swarm routing:
+//   - Yates exact associative memory lookup (hit/miss MIMO)
+//   - Two cortical columns (logits -> softmax) feeding a JSD + error-vector divergence gate
+//   - Nested subgraph scoring delta norm
+pub fn pip_swarm_demo_graph() -> GraphSpec {
+    let p_col1: Map<str, Value> = Map.new()
+    p_col1.insert("value", .Tensor {
+        v: TensorVal { id: "col1_logits", shape: [4], data: [2.4, 0.5, 0.1, -0.3] },
+    })
+    let p_col2: Map<str, Value> = Map.new()
+    p_col2.insert("value", .Tensor {
+        v: TensorVal { id: "col2_logits", shape: [4], data: [0.2, 2.6, 0.1, -0.1] },
+    })
+    let p_jsd: Map<str, Value> = Map.new()
+    p_jsd.insert("threshold", .Float { v: 0.08 })
+
+    let p_key: Map<str, Value> = Map.new()
+    p_key.insert("value", .Text { v: "ark:seed" })
+
+    let p_yates: Map<str, Value> = Map.new()
+    p_yates.insert("mem:ark:seed", .Text { v: "pip_v8_d512_q4400" })
+    p_yates.insert("mem:daughter", .Text { v: "eim1_step400_2.4mb" })
+
+    let p_gain: Map<str, Value> = Map.new()
+    p_gain.insert("factor", .Float { v: 2.0 })
+
+    // Nested subgraph: scales a scalar surprise signal and clamps to [0, 1]
+    let p_clamp: Map<str, Value> = Map.new()
+    p_clamp.insert("lo", .Float { v: 0.0 })
+    p_clamp.insert("hi", .Float { v: 1.0 })
+
+    let sub_alarm = GraphSpec {
+        name: "alarm_normalizer",
+        nodes: [
+            NodeSpec { id: "raw_jsd", kind: "identity" },
+            NodeSpec { id: "boost", kind: "scale", params: move p_gain },
+            NodeSpec { id: "norm", kind: "clamp", params: move p_clamp },
+        ],
+        wires: [
+            WireSpec { from_node: "raw_jsd", from_port: "out", to_node: "boost", to_port: "in" },
+            WireSpec { from_node: "boost", from_port: "out", to_node: "norm", to_port: "in" },
+        ],
+        inputs: ["raw_jsd"],
+        outputs: ["norm.out"],
+    }
+
+    let subgraphs: Map<str, GraphSpec> = Map.new()
+    subgraphs.insert("alarm_normalizer", move sub_alarm)
+
+    GraphSpec {
+        name: "pip_daughter_3layer_swarm",
+        nodes: [
+            NodeSpec { id: "col1", kind: "const", params: move p_col1 },
+            NodeSpec { id: "col2", kind: "const", params: move p_col2 },
+            NodeSpec { id: "soft1", kind: "softmax" },
+            NodeSpec { id: "soft2", kind: "softmax" },
+            NodeSpec { id: "bus", kind: "jsd_gate", params: move p_jsd },
+            NodeSpec { id: "alarm", kind: "subgraph", subgraph: "alarm_normalizer" },
+            NodeSpec { id: "query", kind: "const", params: move p_key },
+            NodeSpec { id: "yates", kind: "yates_lookup", params: move p_yates },
+        ],
+        wires: [
+            WireSpec { from_node: "col1", from_port: "out", to_node: "soft1", to_port: "in" },
+            WireSpec { from_node: "col2", from_port: "out", to_node: "soft2", to_port: "in" },
+            WireSpec { from_node: "soft1", from_port: "out", to_node: "bus", to_port: "p" },
+            WireSpec { from_node: "soft2", from_port: "out", to_node: "bus", to_port: "q" },
+            WireSpec { from_node: "bus", from_port: "jsd", to_node: "alarm", to_port: "raw_jsd" },
+            WireSpec { from_node: "query", from_port: "out", to_node: "yates", to_port: "key" },
+        ],
+        subgraphs: move subgraphs,
+        outputs: ["bus.jsd", "bus.shifted", "bus.delta_vec", "alarm.norm.out", "yates.hit", "yates.val"],
+    }
+}

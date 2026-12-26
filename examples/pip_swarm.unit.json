@@ -1,0 +1,222 @@
+{
+  "name": "pip_daughter_3layer_swarm",
+  "version": "1",
+  "nodes": [
+    {
+      "id": "col1",
+      "kind": "const",
+      "params": {
+        "value": {
+          "Tensor": {
+            "v": {
+              "id": "col1_logits",
+              "shape": [
+                4
+              ],
+              "data": [
+                2.4,
+                0.5,
+                0.1,
+                -0.3
+              ]
+            }
+          }
+        }
+      },
+      "subgraph": ""
+    },
+    {
+      "id": "col2",
+      "kind": "const",
+      "params": {
+        "value": {
+          "Tensor": {
+            "v": {
+              "id": "col2_logits",
+              "shape": [
+                4
+              ],
+              "data": [
+                0.2,
+                2.6,
+                0.1,
+                -0.1
+              ]
+            }
+          }
+        }
+      },
+      "subgraph": ""
+    },
+    {
+      "id": "soft1",
+      "kind": "softmax",
+      "params": {},
+      "subgraph": ""
+    },
+    {
+      "id": "soft2",
+      "kind": "softmax",
+      "params": {},
+      "subgraph": ""
+    },
+    {
+      "id": "bus",
+      "kind": "jsd_gate",
+      "params": {
+        "threshold": {
+          "Float": {
+            "v": 0.08
+          }
+        }
+      },
+      "subgraph": ""
+    },
+    {
+      "id": "alarm",
+      "kind": "subgraph",
+      "params": {},
+      "subgraph": "alarm_normalizer"
+    },
+    {
+      "id": "query",
+      "kind": "const",
+      "params": {
+        "value": {
+          "Text": {
+            "v": "ark:seed"
+          }
+        }
+      },
+      "subgraph": ""
+    },
+    {
+      "id": "yates",
+      "kind": "yates_lookup",
+      "params": {
+        "mem:ark:seed": {
+          "Text": {
+            "v": "pip_v8_d512_q4400"
+          }
+        },
+        "mem:daughter": {
+          "Text": {
+            "v": "eim1_step400_2.4mb"
+          }
+        }
+      },
+      "subgraph": ""
+    }
+  ],
+  "wires": [
+    {
+      "from_node": "col1",
+      "from_port": "out",
+      "to_node": "soft1",
+      "to_port": "in"
+    },
+    {
+      "from_node": "col2",
+      "from_port": "out",
+      "to_node": "soft2",
+      "to_port": "in"
+    },
+    {
+      "from_node": "soft1",
+      "from_port": "out",
+      "to_node": "bus",
+      "to_port": "p"
+    },
+    {
+      "from_node": "soft2",
+      "from_port": "out",
+      "to_node": "bus",
+      "to_port": "q"
+    },
+    {
+      "from_node": "bus",
+      "from_port": "jsd",
+      "to_node": "alarm",
+      "to_port": "raw_jsd"
+    },
+    {
+      "from_node": "query",
+      "from_port": "out",
+      "to_node": "yates",
+      "to_port": "key"
+    }
+  ],
+  "subgraphs": {
+    "alarm_normalizer": {
+      "name": "alarm_normalizer",
+      "version": "1",
+      "nodes": [
+        {
+          "id": "raw_jsd",
+          "kind": "identity",
+          "params": {},
+          "subgraph": ""
+        },
+        {
+          "id": "boost",
+          "kind": "scale",
+          "params": {
+            "factor": {
+              "Float": {
+                "v": 2.0
+              }
+            }
+          },
+          "subgraph": ""
+        },
+        {
+          "id": "norm",
+          "kind": "clamp",
+          "params": {
+            "lo": {
+              "Float": {
+                "v": 0.0
+              }
+            },
+            "hi": {
+              "Float": {
+                "v": 1.0
+              }
+            }
+          },
+          "subgraph": ""
+        }
+      ],
+      "wires": [
+        {
+          "from_node": "raw_jsd",
+          "from_port": "out",
+          "to_node": "boost",
+          "to_port": "in"
+        },
+        {
+          "from_node": "boost",
+          "from_port": "out",
+          "to_node": "norm",
+          "to_port": "in"
+        }
+      ],
+      "subgraphs": {},
+      "inputs": [
+        "raw_jsd"
+      ],
+      "outputs": [
+        "norm.out"
+      ]
+    }
+  },
+  "inputs": [],
+  "outputs": [
+    "bus.jsd",
+    "bus.shifted",
+    "bus.delta_vec",
+    "alarm.norm.out",
+    "yates.hit",
+    "yates.val"
+  ]
+}
