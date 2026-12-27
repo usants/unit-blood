@@ -586,33 +586,10 @@ priv fn eval_pure_node(
     }
 
     if node.kind == "exec" {
-        out.insert("out", .Error { msg: "exec node requires host Process effect (use run_with_host)" })
+        out.insert("out", .Error { msg: "exec node requires a host runner (use run_with_exec)" })
         return out
     }
 
-    out
-}
-
-priv fn eval_exec_node(node: NodeSpec, inputs: Map<str, Value>) -> Map<str, Value> needs { std.sys.Process } {
-    let out: Map<str, Value> = Map.new()
-    let .Some(prog) = (node.params.lookup("program") ?? .Unit).as_text() else {
-        out.insert("out", .Error { msg: "exec node missing string param 'program'" })
-        return out
-    }
-    let cmd = std.sys.command(prog)
-    if inputs.lookup("arg") is .Some(varg) && varg.as_text() is .Some(a) {
-        std.sys.arg(mut cmd, a)
-    }
-    let res = std.sys.Process.run_status(cmd) catch {
-        e => {
-            out.insert("out", .Error { msg: "exec failed: $e" })
-            return out
-        }
-    }
-    match res.status {
-        .Code { code: 0 } => out.insert("out", .Text { v: res.stdout.trim() })
-        _ => out.insert("out", .Error { msg: "exit ${res.status}: ${res.stderr.trim()}" })
-    }
     out
 }
 
@@ -690,8 +667,11 @@ pub fn Runtime.run_pure(mut rt: Runtime) -> RunResult fails { GraphError } {
     rt.collect_result()
 }
 
-// Host-bridged execution: unlocks typed-effect `exec` nodes for Metal/C++/Python bridges
-pub fn Runtime.run_with_host(mut rt: Runtime) -> RunResult needs { std.sys.Process } fails { GraphError } {
+// Extensible reactive execution: caller supplies an effect-polymorphic handler for `exec` nodes
+pub fn Runtime.run_with_exec(
+    mut rt: Runtime,
+    exec_fn: (NodeSpec, Map<str, Value>) -> Map<str, Value> fails E,
+) -> RunResult fails { GraphError, E } {
     let cursor: u64 = 0
     while cursor < rt.queue.len() {
         if rt.ticks >= rt.max_steps {
@@ -716,7 +696,7 @@ pub fn Runtime.run_with_host(mut rt: Runtime) -> RunResult needs { std.sys.Proce
         rt.states.insert(msg.to_node.clone(), move st)
 
         let produced = if node.kind == "exec" {
-            eval_exec_node(node, snapshot)
+            exec_fn(node, snapshot)?
         } else {
             eval_pure_node(rt.spec, node, snapshot, rt.max_steps)?
         }

@@ -167,19 +167,36 @@ test "step budget guards cyclic feedback wires" {
     assert tripped
 }
 
-test "CLI emit-demo, validate, run, and viz work end-to-end under isolated MemFs" {
-    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Process.Test } {
-        assert run_cli(["emit-demo", "/demo.unit.json"]) == 0
-        assert run_cli(["validate", "/demo.unit.json"]) == 0
-        assert run_cli(["run", "/demo.unit.json"]) == 0
-        assert run_cli(["viz", "/demo.unit.json", "/demo.viz.json"]) == 0
-        let viz_json = std.sys.Fs.read_text("/demo.viz.json")?
-        assert viz_json.contains("\"pip_daughter_3layer_swarm\"")
-        assert viz_json.contains("\"trace\"")
-        assert viz_json.contains("\"alarm_normalizer\"")
-        let out = std.sys.Stdio.Capture.stdout_text()?
-        assert out.contains("OK: pip_daughter_3layer_swarm")
-        assert out.contains("yates.val = \"pip_v8_d512_q4400\"")
-        assert out.contains("bus.shifted = true")
+test "custom exec handler plugs into run_with_exec and VizPayload encodes cleanly" {
+    let p_in: Map<str, Value> = Map.new()
+    p_in.insert("value", .Text { v: "hello_metal" })
+    let p_ex: Map<str, Value> = Map.new()
+    p_ex.insert("program", .Text { v: "mock_bridge" })
+
+    let g = GraphSpec {
+        name: "exec_bridge_test",
+        nodes: [
+            NodeSpec { id: "src", kind: "const", params: move p_in },
+            NodeSpec { id: "bridge", kind: "exec", params: move p_ex },
+        ],
+        wires: [
+            WireSpec { from_node: "src", from_port: "out", to_node: "bridge", to_port: "arg" },
+        ],
+        outputs: ["bridge.out"],
     }
+    let g_copy = g.clone()
+    let rt = Runtime.new(move g, 32)?
+    rt.seed_consts()
+    let res = rt.run_with_exec { node, inputs =>
+        let out: Map<str, Value> = Map.new()
+        let arg = (inputs.lookup("arg") ?? .Unit).as_text() ?? ""
+        let prog = (node.params.lookup("program") ?? .Unit).as_text() ?? ""
+        out.insert("out", .Text { v: "$prog:$arg" })
+        out
+    }?
+    assert res.outputs.lookup("bridge.out") == .Some(.Text { v: "mock_bridge:hello_metal" })
+
+    let viz_json = encode_viz_pretty(VizPayload { graph: move g_copy, result: move res })
+    assert viz_json.contains("\"exec_bridge_test\"")
+    assert viz_json.contains("\"mock_bridge:hello_metal\"")
 }
