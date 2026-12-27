@@ -6,7 +6,7 @@ Built for local AI swarms, neural routing (`JSD` divergence + directional error 
 
 ## Install (Blood Package)
 ```sh
-blood pkg add github:usants/unit-blood@v0.1.0
+blood pkg add github:usants/unit-blood@v0.1.0 --name unit_blood
 blood pkg lock
 ```
 
